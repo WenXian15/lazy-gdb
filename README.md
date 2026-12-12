@@ -13,7 +13,7 @@ Instead of running an invisible headless debugger in a background shell, `lazy-g
                     │   Antigravity CLI (agy)     │
                     └──────────────┬──────────────┘
                                    │ MCP (Streamable HTTP)
-                                   │ [http://127.0.0.1:8080/mcp](http://127.0.0.1:8080/mcp)
+                                   │ http://127.0.0.1:8080/mcp
                                    ▼
 ┌───────────────────┐    ┌─────────────────────────┐    ┌───────────────────────┐
 │  Ratatui TUI      │◄──►│  Shared AppState &      │◄──►│  GDB/MI3 Driver       │
@@ -202,7 +202,7 @@ Add `lazy-gdb` to your `agy` MCP configuration:
 {
   "mcpServers": {
     "lazy-gdb": {
-      "url": "[http://127.0.0.1:8080/mcp](http://127.0.0.1:8080/mcp)"
+      "url": "http://127.0.0.1:8080/mcp"
     }
   }
 }
@@ -217,13 +217,13 @@ Add `lazy-gdb` to your `agy` MCP configuration:
 
 ## Implementation Milestones (Agent Build Plan)
 
-- [ ] **Phase 1 — Core GDB/MI3 & State (`src/state.rs`, `src/gdb.rs`, `src/main.rs`):**
+- [x] **Phase 1 — Core GDB/MI3 & State (`src/state.rs`, `src/gdb.rs`, `src/main.rs`):**
   - Implement token-correlated MI3 command/response matching (`oneshot` channels), async `*running` / `*stopped` / `~console` event handling, frame/variable/breakpoint refresh on stop, and step-diff detection (`changed: bool`).
-- [ ] **Phase 2 — PTY Isolation (`src/pty.rs`):**
+- [x] **Phase 2 — PTY Isolation (`src/pty.rs`):**
   - Allocate a PTY via `portable-pty`, pass `-inferior-tty-set <slave_name>` to GDB on startup, and stream inferior output into `AppState::pty_lines`.
-- [ ] **Phase 3 — `lazygit`-Style Ratatui UI (`src/ui.rs`, `src/modal.rs`):**
+- [x] **Phase 3 — `lazygit`-Style Ratatui UI (`src/ui.rs`, `src/modal.rs`):**
   - Implement the 35%/65% split, 5 accordion panels (`[1]`–`[5]`) with `[` / `]` sub-tabs, `syntect` source highlighting, automatic `-data-disassemble` fallback when source is unavailable, `Enter` line-cursor mode, inline `ai_annotations`, and modal popups (`:`, `w`, `?`).
-- [ ] **Phase 4 — Embedded `rmcp` Server & Approval Gate (`src/mcp.rs`):**
+- [x] **Phase 4 — Embedded `rmcp` Server & Approval Gate (`src/mcp.rs`):**
   - Implement all auto-approved and human-gated MCP tools over `axum` + `StreamableHttpService`, execution timeouts on `gdb_continue`, `ControlBaton::Ai` state transitions, and the `[y] Approve / [n] Deny` modal bridge.
-- [ ] **Phase 5 — Verification:**
+- [x] **Phase 5 — Verification:**
   - Include a sample buggy C program (`examples/crash_demo.c`) compiled with `-g -O0` and verify end-to-end stepping, PTY output capture, and live MCP tool execution.
