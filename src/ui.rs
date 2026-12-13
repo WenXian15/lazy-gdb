@@ -125,6 +125,12 @@ fn render_panel_session(frame: &mut Frame, state: &AppState, area: Rect) {
     let pid_part = state
         .pid
         .map(|p| format!(" ({p})"))
+        .or_else(|| {
+            state
+                .remote
+                .as_ref()
+                .map(|r| format!(" ({})", r.addr))
+        })
         .unwrap_or_default();
     let status = state.exec_state.short_label();
     let status_color = match &state.exec_state {
@@ -157,6 +163,17 @@ fn render_panel_session(frame: &mut Frame, state: &AppState, area: Rect) {
                 Span::styled("State:  ", Style::default().fg(Color::Gray)),
                 Span::styled(status, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
             ]),
+        ];
+        if let Some(ref r) = state.remote {
+            l.push(Line::from(vec![
+                Span::styled("Remote: ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!("{} {}", r.mode_str(), r.addr),
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        l.extend([
             Line::from(vec![
                 Span::styled("Baton:  ", Style::default().fg(Color::Gray)),
                 Span::styled(
@@ -180,7 +197,7 @@ fn render_panel_session(frame: &mut Frame, state: &AppState, area: Rect) {
                     Style::default().fg(if state.follow_ai { Color::Green } else { Color::DarkGray }),
                 ),
             ]),
-        ];
+        ]);
         let goal = if state.baton.is_ai() {
             state.baton.summary()
         } else if !state.last_ai_goal.is_empty() {
@@ -1188,6 +1205,9 @@ fn render_bottom_subpane(frame: &mut Frame, state: &AppState, area: Rect) {
     let lines: Vec<Line> = if source.is_empty() {
         vec![Line::from(Span::styled(
             match state.bottom_tab {
+                BottomTab::TargetPty if state.is_remote() => {
+                    "Remote mode: target console stays in QEMU/gdbserver terminal (press 'o' for GDB Console)"
+                }
                 BottomTab::TargetPty => "Target PTY output will appear here once running...",
                 BottomTab::GdbConsole => "GDB console output will appear here...",
             },

@@ -15,6 +15,22 @@ use crate::modal::ModalState;
 pub const MAX_LOG_LINES: usize = 3000;
 pub const MAX_FEED_ENTRIES: usize = 500;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTarget {
+    pub addr: String,
+    pub extended: bool,
+}
+
+impl RemoteTarget {
+    pub fn mode_str(&self) -> &'static str {
+        if self.extended {
+            "extended-remote"
+        } else {
+            "remote"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
     User,
@@ -506,6 +522,7 @@ pub struct AppState {
     // Session metadata
     pub binary_path: String,
     pub inferior_args: Vec<String>,
+    pub remote: Option<RemoteTarget>,
     pub mcp_addr: String,
     pub pid: Option<u32>,
     pub exec_state: ExecState,
@@ -582,6 +599,7 @@ impl AppState {
         Self {
             binary_path,
             inferior_args,
+            remote: None,
             mcp_addr,
             pid: None,
             exec_state: ExecState::NotStarted,
@@ -658,7 +676,18 @@ impl AppState {
         None
     }
 
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn is_plain_remote(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| !r.extended)
+    }
+
     pub fn binary_name(&self) -> &str {
+        if self.binary_path.is_empty() {
+            return "(no symbols)";
+        }
         Path::new(&self.binary_path)
             .file_name()
             .and_then(|s| s.to_str())

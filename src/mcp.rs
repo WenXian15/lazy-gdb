@@ -33,12 +33,15 @@ pub struct ContinueParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AddBreakpointParams {
-    /// Source filename or path (e.g., "parser.c").
+    /// Source filename or path (e.g., "parser.c"), or raw address/symbol when `line` is 0 (e.g., "*0x40000000").
     pub file: String,
-    /// 1-based line number in the source file.
+    /// 1-based line number in the source file (set to 0 to treat `file` as a raw address or symbol name).
     pub line: usize,
     /// Optional C/GDB condition expression (e.g., "hdr->size < 4").
     pub condition: Option<String>,
+    /// Optional hardware breakpoint flag (`-break-insert -h`), useful for QEMU/ROM/flash/kernel debugging.
+    #[serde(default)]
+    pub hardware: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -188,12 +191,19 @@ impl GdbMcpServer {
 
         out.push_str(&format!(
             "Target: {} (PID: {})\nState: {}\n",
-            st.binary_path,
+            if st.binary_path.is_empty() {
+                "(no local symbols)"
+            } else {
+                &st.binary_path
+            },
             st.pid
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "none".to_string()),
             st.exec_state.short_label()
         ));
+        if let Some(ref r) = st.remote {
+            out.push_str(&format!("Remote: {} {}\n", r.mode_str(), r.addr));
+        }
 
         if let ExecState::Stopped(info) = &st.exec_state {
             out.push_str(&format!("Stop Reason: {}", info.reason));
@@ -371,11 +381,15 @@ impl GdbMcpServer {
         Ok(CallToolResult::success(vec![Content::text(report)]))
     }
 
-    #[tool(description = "Starts or restarts target execution (-exec-run) and waits for *stopped (with configurable timeout, default 10s).")]
+    #[tool(description = "Starts or restarts target execution (-exec-run) and waits for *stopped (with configurable timeout, default 10s). Not supported on plain remote stubs (use gdb_continue).")]
     async fn gdb_run(
         &self,
         Parameters(params): Parameters<ContinueParams>,
     ) -> Result<CallToolResult, McpError> {
+        if self.state.read().await.is_plain_remote() {
+            let msg = "Remote target (`target remote`) does not support `-exec-run`. Use `gdb_continue` to resume execution (or `gdb_raw_mi` with `-interpreter-exec console \"monitor system_reset\"` for QEMU).".to_string();
+            return Ok(CallToolResult::error(vec![Content::text(msg)]));
+        }
         let timeout = params.timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
         self.run_exec_tool("gdb_run", "-exec-run", timeout, &format!("timeout={timeout}s"))
             .await
@@ -399,7 +413,7 @@ impl GdbMcpServer {
             .await
     }
 
-    #[tool(description = "Executes -exec-continue (or -exec-run if not yet started) and waits up to timeout_secs (default 10).")]
+    #[tool(description = "Executes -exec-continue (or -exec-run for local/extended-remote targets not yet started) and waits up to timeout_secs (default 10).")]
     async fn gdb_continue(
         &self,
         Parameters(params): Parameters<ContinueParams>,
@@ -407,9 +421,13 @@ impl GdbMcpServer {
         let timeout = params.timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
         let mi_cmd = {
             let st = self.state.read().await;
-            match st.exec_state {
-                ExecState::NotStarted | ExecState::Exited(_) => "-exec-run",
-                _ => "-exec-continue",
+            if st.is_plain_remote() {
+                "-exec-continue"
+            } else {
+                match st.exec_state {
+                    ExecState::NotStarted | ExecState::Exited(_) => "-exec-run",
+                    _ => "-exec-continue",
+                }
             }
         };
         self.run_exec_tool(
@@ -421,19 +439,24 @@ impl GdbMcpServer {
         .await
     }
 
-    #[tool(description = "Inserts a breakpoint (-break-insert) at file:line with optional condition and marks it ◆ [AI] in the TUI.")]
+    #[tool(description = "Inserts a breakpoint (-break-insert) at file:line (or raw symbol/address when line=0) with optional condition and hardware flag, marked ◆ [AI] in the TUI.")]
     async fn gdb_add_breakpoint(
         &self,
         Parameters(params): Parameters<AddBreakpointParams>,
     ) -> Result<CallToolResult, McpError> {
-        let loc = format!("{}:{}", params.file, params.line);
+        let loc = if params.line == 0 {
+            params.file.clone()
+        } else {
+            format!("{}:{}", params.file, params.line)
+        };
+        let hardware = params.hardware.unwrap_or(false);
         let _cancel = self
             .acquire_ai_baton("gdb_add_breakpoint", &format!("Breakpoint at {loc}"))
             .await;
 
         let res = self
             .gdb
-            .add_breakpoint(&loc, params.condition.as_deref(), Owner::Ai)
+            .add_breakpoint_with_opts(&loc, params.condition.as_deref(), hardware, Owner::Ai)
             .await;
         let (msg, is_err) = match res {
             Ok(bp) => (

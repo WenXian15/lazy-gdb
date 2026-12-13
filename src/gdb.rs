@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::state::{
-    Breakpoint, DisasmLine, ExecState, MemoryDump, Owner, Register, SharedState, StackFrame,
-    StopInfo, ThreadInfo, Variable,
+    Breakpoint, DisasmLine, ExecState, MemoryDump, Owner, Register, RemoteTarget, SharedState,
+    StackFrame, StopInfo, ThreadInfo, Variable,
 };
 
 #[derive(Debug, Error)]
@@ -567,6 +567,7 @@ pub struct GdbDriver {
     state: SharedState,
     child_pid: Arc<AtomicU32>,
     reg_names: Arc<RwLock<Vec<String>>>,
+    remote: Option<RemoteTarget>,
     pub exec_lock: Arc<Mutex<()>>,
 }
 
@@ -576,6 +577,18 @@ impl GdbDriver {
         binary_path: &str,
         inferior_args: &[String],
         pty_slave_path: Option<&str>,
+        state: SharedState,
+    ) -> Result<Self, GdbError> {
+        Self::spawn_with_remote(gdb_path, binary_path, inferior_args, pty_slave_path, None, state)
+            .await
+    }
+
+    pub async fn spawn_with_remote(
+        gdb_path: &str,
+        binary_path: &str,
+        inferior_args: &[String],
+        pty_slave_path: Option<&str>,
+        remote: Option<RemoteTarget>,
         state: SharedState,
     ) -> Result<Self, GdbError> {
         let mut cmd = Command::new(gdb_path);
@@ -791,6 +804,7 @@ impl GdbDriver {
             state,
             child_pid,
             reg_names: Arc::new(RwLock::new(Vec::new())),
+            remote: remote.clone(),
             exec_lock: Arc::new(Mutex::new(())),
         };
 
@@ -800,20 +814,53 @@ impl GdbDriver {
         let _ = driver.send_raw("-gdb-set confirm off").await;
         let _ = driver.send_raw("-gdb-set print pretty on").await;
 
-        if let Some(tty) = pty_slave_path {
-            let _ = driver
-                .send_raw(&format!("-inferior-tty-set {}", escape_mi_string(tty)))
-                .await;
+        if let Some(ref r) = remote {
+            {
+                let mut st = driver.state.write().await;
+                st.remote = Some(r.clone());
+            }
+            if r.extended && !inferior_args.is_empty() {
+                let escaped: Vec<String> =
+                    inferior_args.iter().map(|a| escape_mi_string(a)).collect();
+                let _ = driver
+                    .send_raw(&format!("-exec-arguments {}", escaped.join(" ")))
+                    .await;
+            }
+            // Auto-connect to remote GDB stub (e.g. QEMU -s -S or gdbserver).
+            // Note: `-target-select` takes an unquoted target address (`host:port` or `/dev/tty...`).
+            driver
+                .send_raw(&format!(
+                    "-target-select {} {}",
+                    r.mode_str(),
+                    r.addr.trim()
+                ))
+                .await?;
+            {
+                let mut st = driver.state.write().await;
+                if !st.exec_state.is_stopped() {
+                    st.exec_state = ExecState::Stopped(Box::new(StopInfo {
+                        reason: format!("{}-connected", r.mode_str()),
+                        ..Default::default()
+                    }));
+                }
+            }
+        } else {
+            if let Some(tty) = pty_slave_path {
+                let _ = driver
+                    .send_raw(&format!("-inferior-tty-set {}", escape_mi_string(tty)))
+                    .await;
+            }
+
+            if !inferior_args.is_empty() {
+                let escaped: Vec<String> =
+                    inferior_args.iter().map(|a| escape_mi_string(a)).collect();
+                let _ = driver
+                    .send_raw(&format!("-exec-arguments {}", escaped.join(" ")))
+                    .await;
+            }
         }
 
-        if !inferior_args.is_empty() {
-            let escaped: Vec<String> = inferior_args.iter().map(|a| escape_mi_string(a)).collect();
-            let _ = driver
-                .send_raw(&format!("-exec-arguments {}", escaped.join(" ")))
-                .await;
-        }
-
-        // Cache register names once
+        // Cache register names (queried *after* -target-select so remote XML arch registers are known)
         if let Ok(res) = driver.send_raw("-data-list-register-names").await {
             if let Some(list) = res.get("register-names").and_then(|v| v.as_list()) {
                 let names: Vec<String> = list
@@ -825,6 +872,11 @@ impl GdbDriver {
                     .collect();
                 *driver.reg_names.write().await = names;
             }
+        }
+
+        // Immediately populate frames, registers, and disassembly for remote stubs halted on connect
+        if remote.is_some() {
+            driver.refresh_all_on_stop().await;
         }
 
         Ok(driver)
@@ -999,7 +1051,21 @@ impl GdbDriver {
         condition: Option<&str>,
         owner: Owner,
     ) -> Result<Breakpoint, GdbError> {
+        self.add_breakpoint_with_opts(location, condition, false, owner)
+            .await
+    }
+
+    pub async fn add_breakpoint_with_opts(
+        &self,
+        location: &str,
+        condition: Option<&str>,
+        hardware: bool,
+        owner: Owner,
+    ) -> Result<Breakpoint, GdbError> {
         let mut cmd = String::from("-break-insert");
+        if hardware {
+            cmd.push_str(" -h");
+        }
         if let Some(cond) = condition.filter(|c| !c.trim().is_empty()) {
             cmd.push_str(&format!(" -c {}", escape_mi_string(cond)));
         }
@@ -1434,6 +1500,11 @@ impl GdbDriver {
     }
 
     pub async fn shutdown(&self) {
+        if self.remote.is_some() {
+            // Detach cleanly so quitting lazy-gdb leaves QEMU / remote stub running
+            let _ = tokio::time::timeout(Duration::from_millis(500), self.send_raw("-target-detach"))
+                .await;
+        }
         let _ = tokio::time::timeout(Duration::from_millis(500), self.send_raw("-gdb-exit")).await;
     }
 }

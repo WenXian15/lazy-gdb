@@ -168,7 +168,7 @@ The MCP server listens on Streamable HTTP (`127.0.0.1:8080/mcp` by default). All
 | `gdb_step` | *(none)* | Executes `-exec-step` and waits for `*stopped` (with timeout). |
 | `gdb_finish` | *(none)* | Executes `-exec-finish` and waits for `*stopped` (with timeout). |
 | `gdb_continue` | `timeout_secs?: u64` | Executes `-exec-continue` and waits up to `timeout_secs` (default `10`). |
-| `gdb_add_breakpoint` | `file: String, line: usize, condition?: String` | Inserts breakpoint (`-break-insert`) and marks it `◆ [AI]` in `[4]`. |
+| `gdb_add_breakpoint` | `file: String, line: usize, condition?: String, hardware?: bool` | Inserts breakpoint (`-break-insert`, `-h` if hardware; `line=0` accepts raw symbol/`*0xaddr`) and marks it `◆ [AI]` in `[4]`. |
 | `gdb_remove_breakpoint` | `id: usize` | Removes breakpoint (`-break-delete`). |
 | `gdb_backtrace` | `max_frames?: usize` | Returns formatted stack frames (`-stack-list-frames`). |
 | `gdb_locals` | `frame?: usize` | Selects frame if provided and returns local variables (`-stack-list-variables`). |
@@ -195,6 +195,21 @@ The MCP server listens on Streamable HTTP (`127.0.0.1:8080/mcp` by default). All
 cargo build --release
 ./target/release/lazy-gdb ./path/to/debug_binary -- --target-arg1 foo
 ```
+
+#### Remote / QEMU Debugging (`--remote`)
+Start QEMU (or `gdbserver`) in one terminal, then connect `lazy-gdb` in another:
+```bash
+# Terminal 1: QEMU halted at boot with GDB stub on :1234
+qemu-system-aarch64 ... -s -S
+# (or user-mode: qemu-aarch64 -g 1234 ./my_arm_elf)
+
+# Terminal 2: Auto-connect lazy-gdb with local ELF symbols
+./target/release/lazy-gdb --gdb-path gdb-multiarch --remote 127.0.0.1:1234 ./my_arm_elf
+
+# For `gdbserver --multi :1234` (supports `r` / restarting):
+./target/release/lazy-gdb --remote 127.0.0.1:1234 --extended-remote ./my_elf
+```
+*(In `--remote` mode, `lazy-gdb` auto-connects via `-target-select remote`, populates registers/frames/disassembly immediately, always uses `-exec-continue` for `c`/`gdb_continue`, and detaches cleanly on `q` so QEMU stays running.)*
 
 ### 2. Configure Antigravity (`agy`)
 Add `lazy-gdb` to your `agy` MCP configuration:

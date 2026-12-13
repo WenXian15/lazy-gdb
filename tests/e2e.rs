@@ -13,7 +13,7 @@ use lazy_gdb::gdb::{ExecWaitOutcome, GdbDriver};
 use lazy_gdb::mcp::spawn_mcp_server;
 use lazy_gdb::pty::PtyHandle;
 use lazy_gdb::state::{
-    AppState, ControlBaton, ExecState, HypothesisStatus, Owner, Panel, SharedState,
+    AppState, ControlBaton, ExecState, HypothesisStatus, Owner, Panel, RemoteTarget, SharedState,
 };
 use lazy_gdb::ui;
 
@@ -613,4 +613,276 @@ async fn test_mcp_continue_timeout_and_interrupt() {
     shutdown.cancel();
     gdb.shutdown().await;
     let _ = std::fs::remove_file(&bin);
+}
+
+fn rsp_packet(payload: &str) -> Vec<u8> {
+    let csum: u8 = payload.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+    format!("${payload}#{csum:02x}").into_bytes()
+}
+
+/// Minimal TCP GDB Remote Serial Protocol (RSP) stub mimicking `qemu -s -S` on x86_64.
+async fn spawn_mock_qemu_rsp_stub() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_hw_bp = Arc::new(AtomicBool::new(false));
+    let saw_detach = Arc::new(AtomicBool::new(false));
+
+    let hw_flag = saw_hw_bp.clone();
+    let detach_flag = saw_detach.clone();
+
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut rip: u64 = 0x0040_1000;
+        let mut no_ack = false;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+
+        while let Ok(n) = sock.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+
+            while let Some(dollar) = buf.iter().position(|&b| b == b'$') {
+                if dollar > 0 {
+                    buf.drain(..dollar);
+                }
+                let Some(hash) = buf.iter().position(|&b| b == b'#') else {
+                    break;
+                };
+                if buf.len() < hash + 3 {
+                    break;
+                }
+                let payload = String::from_utf8_lossy(&buf[1..hash]).into_owned();
+                buf.drain(..hash + 3);
+
+                if !no_ack {
+                    let _ = sock.write_all(b"+").await;
+                }
+
+                let reply: Option<String> = if payload.starts_with("qSupported") {
+                    Some("PacketSize=4096;QStartNoAckMode+;hwbreak+;swbreak+".to_string())
+                } else if payload == "QStartNoAckMode" {
+                    no_ack = true;
+                    Some("OK".to_string())
+                } else if payload == "?" {
+                    Some("S05".to_string())
+                } else if payload == "qC" {
+                    Some("QC1".to_string())
+                } else if payload == "qfThreadInfo" {
+                    Some("m1".to_string())
+                } else if payload == "qsThreadInfo" {
+                    Some("l".to_string())
+                } else if payload.starts_with("qAttached") {
+                    Some("1".to_string())
+                } else if payload.starts_with("Hg") || payload.starts_with("Hc") {
+                    Some("OK".to_string())
+                } else if payload == "g" {
+                    // Default GDB x86 target register packet without XML/ELF: 312 bytes (eip at offset 8*4)
+                    let mut regs = vec![0u8; 312];
+                    regs[8 * 4..9 * 4].copy_from_slice(&(rip as u32).to_le_bytes());
+                    let hex: String = regs.iter().map(|b| format!("{b:02x}")).collect();
+                    Some(hex)
+                } else if let Some(rest) = payload.strip_prefix('m') {
+                    let len = rest
+                        .split_once(',')
+                        .and_then(|(_, l)| usize::from_str_radix(l, 16).ok())
+                        .unwrap_or(16)
+                        .min(256);
+                    // Return x86_64 NOP instructions (0x90)
+                    Some("90".repeat(len))
+                } else if payload.starts_with("Z1,") {
+                    hw_flag.store(true, Ordering::SeqCst);
+                    Some("OK".to_string())
+                } else if payload.starts_with("Z0,")
+                    || payload.starts_with("z0,")
+                    || payload.starts_with("z1,")
+                {
+                    Some("OK".to_string())
+                } else if payload == "vCont?" {
+                    Some("vCont;c;s".to_string())
+                } else if payload.starts_with("vCont;c") || payload == "c" {
+                    rip = rip.wrapping_add(4);
+                    Some("S05".to_string())
+                } else if payload.starts_with("vCont;s") || payload == "s" {
+                    rip = rip.wrapping_add(1);
+                    Some("S05".to_string())
+                } else if payload == "D" {
+                    detach_flag.store(true, Ordering::SeqCst);
+                    let _ = sock.write_all(&rsp_packet("OK")).await;
+                    break;
+                } else {
+                    Some(String::new())
+                };
+
+                if let Some(resp) = reply {
+                    let _ = sock.write_all(&rsp_packet(&resp)).await;
+                }
+            }
+        }
+    });
+
+    (addr, saw_hw_bp, saw_detach)
+}
+
+#[tokio::test]
+async fn test_remote_qemu_stub_autoconnect_hwbreak_continue_and_detach() {
+    use std::sync::atomic::Ordering;
+
+    let (stub_addr, saw_hw_bp, saw_detach) = spawn_mock_qemu_rsp_stub().await;
+    let state: SharedState = Arc::new(RwLock::new(AppState::new(
+        String::new(),
+        vec![],
+        "127.0.0.1:0".into(),
+    )));
+
+    let remote = RemoteTarget {
+        addr: stub_addr.to_string(),
+        extended: false,
+    };
+
+    let gdb = GdbDriver::spawn_with_remote("gdb", "", &[], None, Some(remote), state.clone())
+        .await
+        .expect("spawn GDB and auto-connect to remote stub");
+
+    // 1. Auto-connected without local symbols -> registers & disassembly populated immediately
+    {
+        let st = state.read().await;
+        assert!(st.is_remote());
+        assert!(st.is_plain_remote());
+        assert!(st.exec_state.is_stopped());
+        assert!(
+            st.registers
+                .iter()
+                .any(|r| (r.name == "rip" || r.name == "eip") && r.value == "0x401000"),
+            "expected pc=0x401000 in registers: {:?}",
+            st.registers.iter().take(20).collect::<Vec<_>>()
+        );
+        assert!(
+            st.disassembly.iter().any(|d| d.inst.contains("nop")),
+            "expected disassembly fallback with nop instructions: {:?}",
+            st.disassembly
+        );
+    }
+
+    // 2. Verify MCP server behavior in remote mode
+    let shutdown = CancellationToken::new();
+    let mcp_addr = spawn_mcp_server("127.0.0.1:0", gdb.clone(), state.clone(), shutdown.clone())
+        .await
+        .expect("spawn MCP server");
+    let url = format!("http://{mcp_addr}/mcp");
+    let client = reqwest::Client::new();
+
+    let (_, sid_opt, _) = mcp_post(
+        &client,
+        &url,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "remote-test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let sid = sid_opt.unwrap();
+    let _ = mcp_post(
+        &client,
+        &url,
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    // 3. gdb_run on plain remote must fail gracefully with helpful hint
+    let (_, _, run_body) = mcp_post(
+        &client,
+        &url,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "gdb_run", "arguments": {} }
+        }),
+    )
+    .await;
+    let run_json = parse_mcp_http_body(&run_body);
+    assert_eq!(run_json["result"]["isError"], json!(true));
+    assert!(run_json["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("gdb_continue"));
+
+    // 4. Insert hardware breakpoint at raw address (*0x401004, line=0, hardware=true)
+    let (_, _, bp_body) = mcp_post(
+        &client,
+        &url,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "gdb_add_breakpoint",
+                "arguments": {
+                    "file": "*0x401004",
+                    "line": 0,
+                    "hardware": true
+                }
+            }
+        }),
+    )
+    .await;
+    let bp_json = parse_mcp_http_body(&bp_body);
+    assert_ne!(bp_json["result"]["isError"], json!(true), "hw break failed: {bp_json}");
+
+    // 5. Continue -> mock stub receives Z1 hw break & advances RIP to 0x401004
+    let (_, _, cont_body) = mcp_post(
+        &client,
+        &url,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "gdb_continue", "arguments": { "timeout_secs": 5 } }
+        }),
+    )
+    .await;
+    let cont_text = parse_mcp_http_body(&cont_body)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(cont_text.contains("Remote: remote"), "missing remote line in context:\n{cont_text}");
+    assert!(saw_hw_bp.load(Ordering::SeqCst), "expected Z1 hardware breakpoint packet on wire");
+    {
+        let st = state.read().await;
+        assert!(
+            st.registers
+                .iter()
+                .any(|r| (r.name == "rip" || r.name == "eip") && r.value == "0x401004"),
+            "expected pc to advance to 0x401004 after continue"
+        );
+    }
+
+    // 6. Shutdown must detach cleanly (sending RSP 'D') without killing remote stub
+    shutdown.cancel();
+    gdb.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(saw_detach.load(Ordering::SeqCst), "expected -target-detach (RSP 'D') on shutdown");
 }

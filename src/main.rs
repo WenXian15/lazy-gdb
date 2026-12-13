@@ -21,7 +21,7 @@ use lazy_gdb::modal::ModalState;
 use lazy_gdb::pty::PtyHandle;
 use lazy_gdb::state::{
     AiTab, AppState, BottomTab, BreakpointsTab, ControlBaton, ExecState, LocalsTab, Owner, Panel,
-    SharedState, ThreadsFramesTab,
+    RemoteTarget, SharedState, ThreadsFramesTab,
 };
 use lazy_gdb::ui;
 
@@ -32,14 +32,22 @@ use lazy_gdb::ui;
     about = "A keyboard-driven, lazygit-style TUI for GDB with an embedded MCP server for live human-AI co-debugging"
 )]
 struct Cli {
-    /// Path to the target executable to debug
-    target: String,
+    /// Path to the target ELF / executable (optional when --remote is specified)
+    target: Option<String>,
+
+    /// Connect to a remote GDB stub on startup (e.g. QEMU -s -S at 127.0.0.1:1234)
+    #[arg(long, value_name = "HOST:PORT")]
+    remote: Option<String>,
+
+    /// Use extended-remote protocol (e.g. for `gdbserver --multi`) instead of standard remote
+    #[arg(long, requires = "remote")]
+    extended_remote: bool,
 
     /// Address to bind the embedded Streamable HTTP MCP server
     #[arg(long, default_value = "127.0.0.1:8080")]
     mcp_addr: String,
 
-    /// Path to the gdb binary
+    /// Path to the gdb binary (e.g. `gdb-multiarch` for ARM/RISC-V QEMU targets)
     #[arg(long, default_value = "gdb")]
     gdb_path: String,
 
@@ -57,6 +65,16 @@ fn restore_terminal() {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.target.is_none() && cli.remote.is_none() {
+        anyhow::bail!("missing <TARGET> executable (only optional when --remote <HOST:PORT> is set)");
+    }
+
+    let target_path = cli.target.clone().unwrap_or_default();
+    let remote_target = cli.remote.as_ref().map(|addr| RemoteTarget {
+        addr: addr.clone(),
+        extended: cli.extended_remote,
+    });
+
     // Ensure panics always restore the terminal cleanly
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -65,20 +83,26 @@ async fn main() -> Result<()> {
     }));
 
     let state: SharedState = Arc::new(RwLock::new(AppState::new(
-        cli.target.clone(),
+        target_path.clone(),
         cli.inferior_args.clone(),
         cli.mcp_addr.clone(),
     )));
 
-    // 1. Allocate isolated PTY for target stdout/stderr
-    let pty = PtyHandle::spawn(state.clone())?;
+    // 1. Allocate isolated PTY only for local child debugging (remote QEMU/gdbserver keeps its own console)
+    let pty = if remote_target.is_none() {
+        Some(PtyHandle::spawn(state.clone())?)
+    } else {
+        state.write().await.bottom_tab = BottomTab::GdbConsole;
+        None
+    };
 
-    // 2. Spawn GDB/MI3 driver wired to the PTY slave
-    let gdb = GdbDriver::spawn(
+    // 2. Spawn GDB/MI3 driver (auto-connecting to --remote stub when configured)
+    let gdb = GdbDriver::spawn_with_remote(
         &cli.gdb_path,
-        &cli.target,
+        &target_path,
         &cli.inferior_args,
-        Some(&pty.slave_path),
+        pty.as_ref().map(|p| p.slave_path.as_str()),
+        remote_target.clone(),
         state.clone(),
     )
     .await?;
@@ -90,10 +114,18 @@ async fn main() -> Result<()> {
     {
         let mut st = state.write().await;
         st.mcp_addr = bound_addr.to_string();
-        st.set_status(format!(
-            "Ready — MCP at http://{bound_addr}/mcp | PTY at {}",
-            pty.slave_path
-        ));
+        if let Some(ref r) = remote_target {
+            st.set_status(format!(
+                "Connected ({} {}) — MCP at http://{bound_addr}/mcp",
+                r.mode_str(),
+                r.addr
+            ));
+        } else if let Some(ref p) = pty {
+            st.set_status(format!(
+                "Ready — MCP at http://{bound_addr}/mcp | PTY at {}",
+                p.slave_path
+            ));
+        }
     }
 
     // 4. Auto-refresh UI state on user-driven *stopped transitions
@@ -306,8 +338,14 @@ async fn handle_key(key: KeyEvent, gdb: &GdbDriver, state: &SharedState) -> Resu
         }
         KeyCode::Char('r') => {
             if ensure_user_baton(state).await {
-                let res = gdb.run_target().await;
-                report_cmd_result("Started target (-exec-run)", res, state).await;
+                if state.read().await.is_plain_remote() {
+                    state.write().await.set_status(
+                        "Remote stub does not support 'run' — press 'c' to continue or ':' -> 'monitor system_reset'",
+                    );
+                } else {
+                    let res = gdb.run_target().await;
+                    report_cmd_result("Started target (-exec-run)", res, state).await;
+                }
             }
         }
         KeyCode::Char('n') => {
@@ -330,11 +368,14 @@ async fn handle_key(key: KeyEvent, gdb: &GdbDriver, state: &SharedState) -> Resu
         }
         KeyCode::Char('c') => {
             if ensure_user_baton(state).await {
-                let not_started = matches!(
-                    state.read().await.exec_state,
-                    ExecState::NotStarted | ExecState::Exited(_)
-                );
-                let res = if not_started {
+                let (plain_remote, not_started) = {
+                    let st = state.read().await;
+                    (
+                        st.is_plain_remote(),
+                        matches!(st.exec_state, ExecState::NotStarted | ExecState::Exited(_)),
+                    )
+                };
+                let res = if !plain_remote && not_started {
                     gdb.run_target().await
                 } else {
                     gdb.exec_continue().await
